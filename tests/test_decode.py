@@ -96,12 +96,78 @@ def test_linux_sll2_linktype():
     assert packet.payload == b"sll2"
 
 
+def test_linux_sll_vlan_tag_is_unwrapped():
+    inner = ipv4_packet("192.0.2.1", "198.51.100.2", 6, tcp_segment(80, 40000, b"sllvlan"))
+    header = b"\x00\x00\x00\x01\x00\x06" + b"\x02\x00\x00\x00\x00\x01\x00\x00"
+    frame = (
+        header
+        + struct.pack(">HHH", 0x8100, 42, 0x0800)
+        + inner
+    )
+    packet = _decode_one(frame, linktype=113)
+    assert packet.decode_error == ""
+    assert packet.vlan_ids == [42]
+    assert packet.ethertype == 0x0800
+    assert packet.payload == b"sllvlan"
+
+
+def test_linux_sll2_double_vlan_tags_are_unwrapped():
+    inner = ipv4_packet("192.0.2.1", "198.51.100.2", 6, tcp_segment(80, 40000, b"sll2vlan"))
+    header = struct.pack(">HHIHBB", 0x88A8, 0, 1, 1, 0, 6) + b"\x02\x00\x00\x00\x00\x01\x00\x00"
+    frame = (
+        header
+        + struct.pack(">HHH", 10, 0x8100, 42)
+        + struct.pack(">H", 0x0800)
+        + inner
+    )
+    packet = _decode_one(frame, linktype=276)
+    assert packet.decode_error == ""
+    assert packet.vlan_ids == [10, 42]
+    assert packet.payload == b"sll2vlan"
+
+
+def test_linux_sll_truncated_vlan_tag_is_decode_error():
+    header = b"\x00\x00\x00\x01\x00\x06" + b"\x02\x00\x00\x00\x00\x01\x00\x00"
+    frame = header + struct.pack(">H", 0x8100) + b"\x00\x2a"
+    packet = _decode_one(frame, linktype=113)
+    assert packet.decode_error == "truncated VLAN header"
+
+
 def test_bsd_loopback_linktype():
     inner = ipv4_packet("127.0.0.1", "127.0.0.1", 17, b"\x00\x35\x00\x35\x00\x08\x00\x00")
     packet = _decode_one(struct.pack("<I", 2) + inner, linktype=0)
     assert packet.decode_error == ""
     assert packet.transport == "udp"
     assert packet.src_ip == "127.0.0.1"
+
+
+def test_loopback_linktype_108_ipv4():
+    # LINKTYPE_LOOPBACK carries the address family in network byte order.
+    inner = ipv4_packet("127.0.0.1", "127.0.0.1", 17, b"\x00\x35\x00\x35\x00\x08\x00\x00")
+    packet = _decode_one(struct.pack(">I", 2) + inner, linktype=108)
+    assert packet.decode_error == ""
+    assert packet.transport == "udp"
+    assert packet.src_ip == "127.0.0.1"
+
+
+def test_loopback_linktype_108_ipv6_address_families():
+    inner = ipv6_packet(
+        "::1", "::1", 17, b"\x00\x35\x00\x35\x00\x08\x00\x00"
+    )
+    for af in (24, 28, 30):
+        packet = _decode_one(struct.pack(">I", af) + inner, linktype=108)
+        assert packet.decode_error == ""
+        assert packet.ip_version == 6
+        assert packet.transport == "udp"
+
+
+def test_loopback_linktype_108_rejects_unknown_address_family():
+    inner = ipv4_packet("127.0.0.1", "127.0.0.1", 17, b"\x00\x35\x00\x35\x00\x08\x00\x00")
+    packet = _decode_one(struct.pack(">I", 999) + inner, linktype=108)
+    assert "address family" in packet.decode_error
+    # The same value in host (little-endian) order is not AF_INET here.
+    packet = _decode_one(struct.pack("<I", 2) + inner, linktype=108)
+    assert "address family" in packet.decode_error
 
 
 def test_raw_linktype_12():
@@ -198,6 +264,52 @@ def test_ipv6_atomic_fragment_decodes_as_transport():
     assert packet.fragmented is False
     assert packet.transport == "tcp"
     assert packet.payload == b"whole"
+
+
+def test_ipv6_ah_header_is_walked():
+    # AH: next header TCP, payload-length field 2 means (2 + 2) * 4 = 16 bytes.
+    segment = tcp_segment(1111, 80, b"ahdata")
+    ah = struct.pack(">BBHIII", 6, 2, 0, 0x11223344, 7, 0)
+    assert len(ah) == 16
+    frame = eth_frame(
+        ipv6_packet("2001:db8::1", "2001:db8::2", 51, ah + segment),
+        ethertype=0x86DD,
+    )
+    packet = _decode_one(frame)
+    assert packet.decode_error == ""
+    assert packet.transport == "tcp"
+    assert packet.payload == b"ahdata"
+
+
+def test_ipv6_mobility_header_is_walked():
+    segment = tcp_segment(1111, 80, b"mobility")
+    ext = struct.pack(">BB", 6, 0) + b"\x00" * 6
+    frame = eth_frame(
+        ipv6_packet("2001:db8::1", "2001:db8::2", 135, ext + segment),
+        ethertype=0x86DD,
+    )
+    packet = _decode_one(frame)
+    assert packet.decode_error == ""
+    assert packet.transport == "tcp"
+    assert packet.payload == b"mobility"
+
+
+def test_ipv6_atomic_fragment_then_destination_options():
+    # An atomic fragment (offset 0, More Fragments clear) is a whole
+    # packet, so the Destination Options header after it is a real
+    # extension header, not fragment payload.
+    segment = tcp_segment(1111, 80, b"afterfrag")
+    dest = struct.pack(">BB", 6, 0) + b"\x00" * 6
+    frag_hdr = struct.pack(">BBHI", 60, 0, 0x0000, 0x11111111)
+    frame = eth_frame(
+        ipv6_packet("2001:db8::1", "2001:db8::2", 44, frag_hdr + dest + segment),
+        ethertype=0x86DD,
+    )
+    packet = _decode_one(frame)
+    assert packet.decode_error == ""
+    assert packet.fragmented is False
+    assert packet.transport == "tcp"
+    assert packet.payload == b"afterfrag"
 
 
 def test_decode_capture_counts_truncated_capture_length(tmp_path):

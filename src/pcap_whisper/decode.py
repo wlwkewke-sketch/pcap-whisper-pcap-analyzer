@@ -25,6 +25,7 @@ LINKTYPE_NAMES = {
     1: "Ethernet",
     12: "Raw IP",
     101: "Raw IP",
+    108: "Loopback",
     113: "Linux cooked (SLL)",
     276: "Linux cooked v2 (SLL2)",
 }
@@ -124,6 +125,19 @@ class _DecodeError(ValueError):
     pass
 
 
+def _unwrap_vlan_tags(
+    data: bytes, offset: int, ethertype: int, packet: DecodedPacket
+) -> tuple[int, int]:
+    while ethertype in (_ETHERTYPE_VLAN, _ETHERTYPE_QINQ):
+        if len(data) < offset + 4:
+            raise _DecodeError("truncated VLAN header")
+        tci = struct.unpack_from(">H", data, offset)[0]
+        packet.vlan_ids.append(tci & 0x0FFF)
+        ethertype = struct.unpack_from(">H", data, offset + 2)[0]
+        offset += 4
+    return offset, ethertype
+
+
 def _strip_link_layer(
     data: bytes, linktype: int, packet: DecodedPacket
 ) -> tuple[bytes | None, int | None]:
@@ -151,15 +165,24 @@ def _strip_link_layer(
         if len(data) < 16:
             raise _DecodeError("truncated Linux SLL header")
         ethertype = struct.unpack_from(">H", data, 14)[0]
-        return data[16:], ethertype
+        offset, ethertype = _unwrap_vlan_tags(data, 16, ethertype, packet)
+        return data[offset:], ethertype
     if linktype == 276:  # Linux SLL2
         if len(data) < 20:
             raise _DecodeError("truncated Linux SLL2 header")
         ethertype = struct.unpack_from(">H", data, 0)[0]
-        return data[20:], ethertype
+        offset, ethertype = _unwrap_vlan_tags(data, 20, ethertype, packet)
+        return data[offset:], ethertype
     if linktype == 0:  # BSD loopback: 4-byte address family, host order
         if len(data) < 4:
             raise _DecodeError("truncated loopback header")
+        return data[4:], None
+    if linktype == 108:  # Loopback: 4-byte address family, network order
+        if len(data) < 4:
+            raise _DecodeError("truncated loopback header")
+        family = struct.unpack_from(">I", data, 0)[0]
+        if family not in (2, 24, 28, 30):
+            raise _DecodeError(f"invalid loopback address family {family}")
         return data[4:], None
     raise _DecodeError(f"unsupported linktype {linktype}")
 
@@ -228,25 +251,31 @@ def _decode_ipv6(data: bytes, packet: DecodedPacket) -> None:
     offset = 40
     next_header = packet.ip_proto
     # Walk common extension headers; give up (transport "other") on the rest.
-    while next_header in (0, 43, 60, 44):
-        if next_header == 44:  # Fragment: 8 bytes, no transport header follows here
+    while next_header in (0, 43, 51, 60, 135, 44):
+        if next_header == 44:  # Fragment header: 8 bytes.
             if offset + 8 > end:
                 raise _DecodeError("truncated IPv6 fragment header")
             offset_flags = struct.unpack_from(">H", data, offset + 2)[0]
             frag_off = offset_flags >> 3
             # The low bit is the More Fragments flag. A first fragment
             # (offset 0, M=1) is still a fragment; only an atomic
-            # fragment (offset 0, M=0) carries a whole transport header.
+            # fragment (offset 0, M=0) carries a whole packet, so the
+            # walk continues with whatever header follows it.
             packet.fragmented = frag_off > 0 or bool(offset_flags & 1)
             packet.fragment_offset = frag_off
             packet.ip_proto = data[offset]
-            packet._transport_data = (
-                b"" if packet.fragmented else data[offset + 8 : end]
-            )
-            return
+            if packet.fragmented:
+                packet._transport_data = b""
+                return
+            next_header = data[offset]
+            offset += 8
+            continue
         if offset + 2 > end:
             raise _DecodeError("truncated IPv6 extension header")
-        header_len = (data[offset + 1] + 1) * 8
+        if next_header == 51:  # AH: length field counts 4-octet units, minus 2.
+            header_len = (data[offset + 1] + 2) * 4
+        else:
+            header_len = (data[offset + 1] + 1) * 8
         if offset + header_len > end:
             raise _DecodeError("truncated IPv6 extension header")
         next_header = data[offset]

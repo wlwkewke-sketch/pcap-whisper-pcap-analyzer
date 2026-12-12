@@ -313,9 +313,9 @@ Labelled leads: regular timing and sizes also match monitoring, NTP, and schedul
   TLS record, are not identified.
 - DNS over TCP is parsed from reassembled streams. A message whose
   segments are missing from the capture is counted as a parse warning.
-- Supported link types are Ethernet (1), BSD loopback (0), raw IP (12
-  and 101), Linux SLL (113), and Linux SLL2 (276). Packets on other link
-  types are counted as undecodable with a warning.
+- Supported link types are Ethernet (1), BSD loopback (0), loopback (108),
+  raw IP (12 and 101), Linux SLL (113), and Linux SLL2 (276). Packets on
+  other link types are counted as undecodable with a warning.
 - The `tshark filter` names a protocol (`ftp`, `http`, and so on) only
   when the finding packets use that service's default port. On a
   non-default port the filter is frame numbers, addresses, and ports
